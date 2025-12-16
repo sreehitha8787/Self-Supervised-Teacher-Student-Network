@@ -13,9 +13,7 @@ class Projector(nn.Module):
         return self.conv(x)
 
 def spatial_attention_map(feat: torch.Tensor) -> torch.Tensor:
-    # feat: (B,C,H,W) -> attention map (B,1,H,W) normalized
-    attn = feat.abs().mean(1, keepdim=True)  # (B,1,H,W)
-    # normalize per sample to unit sum
+    attn = feat.abs().mean(1, keepdim=True)  
     b = attn.view(attn.size(0), -1)
     b_sum = b.sum(dim=1, keepdim=True).clamp(min=1e-6)
     b = b / b_sum
@@ -36,22 +34,16 @@ def normalized_quadratic(probs: torch.Tensor, eps=1e-8) -> torch.Tensor:
     return fq / (denom + eps)
 
 class FuzzinessDistillationLoss(nn.Module):
-    """
-    Multi-term loss combining supervised CE, logit KD, feature MSE, attention transfer, relational KD, and fuzziness matching.
-    Usage: instantiate with lists of student/teacher feature indices you will provide from hooks.
-    forward(student_logits, student_feats, teacher_logits, teacher_feats, labels)
-    Returns: total_loss, dict(components)
-    """
     def __init__(self,
-                 alpha=1.0,          # supervised CE weight
-                 beta=0.2,           # initial KD weight (ramped externally or use beta_target/beta_ramp)
+                 alpha=1.0,          
+                 beta=0.2,           
                  beta_target=0.8,
                  beta_ramp=20,
                  temp=2.0,
-                 feat_weight=500.0,  # feature mimic weight (per-layer scaled)
-                 attn_weight=1000.0, # attention transfer weight
-                 fuzz_weight=1.0,    # fuzziness MSE weight
-                 rel_weight=0.0,     # relational loss weight (optional)
+                 feat_weight=500.0,  
+                 attn_weight=1000.0, 
+                 fuzz_weight=1.0,    
+                 rel_weight=0.0,     
                  fuzz_measure='shannon',
                  label_smoothing=0.0,
                  eps=1e-8,
@@ -70,11 +62,9 @@ class FuzzinessDistillationLoss(nn.Module):
         self.eps = eps
         self.device = device
         self.ce = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
-        # projector cache (student_ch -> teacher_ch) created on-demand
         self.projectors = nn.ModuleDict()
 
     def _get_projector(self, s_ch:int, t_ch:int, key:str):
-        # key unique for pair - stored in module dict so it moves with .to(device)
         if key in self.projectors:
             return self.projectors[key]
         proj = Projector(s_ch, t_ch)
@@ -82,12 +72,11 @@ class FuzzinessDistillationLoss(nn.Module):
         return proj
 
     def _logit_kd(self, s_logits, t_logits):
-        # KL(teacher || student) with T scaling
         s_log = F.log_softmax(s_logits / self.T, dim=-1)
         with torch.no_grad():
             t_prob = F.softmax(t_logits / self.T, dim=-1)
             t_log = torch.log(t_prob.clamp(min=self.eps))
-        kl = torch.sum(t_prob * (t_log - s_log), dim=-1)  # per-sample
+        kl = torch.sum(t_prob * (t_log - s_log), dim=-1)  
         return (kl.mean() * (self.T*self.T))
 
     def _fuzziness_index(self, probs):
@@ -97,12 +86,9 @@ class FuzzinessDistillationLoss(nn.Module):
             return normalized_quadratic(probs, eps=self.eps)
 
     def _feature_mse(self, s_feats:List[torch.Tensor], t_feats:List[torch.Tensor]):
-        # expects lists of same length in corresponding order
         losses = []
         for idx, (sf, tf) in enumerate(zip(s_feats, t_feats)):
-            # sf: (B,Cs,Hs,Ws), tf: (B,Ct,Ht,Wt)
             if sf.shape[2:] != tf.shape[2:]:
-                # spatial mismatch: try adaptive avg pool student to teacher spatial size
                 sf_resized = F.adaptive_avg_pool2d(sf, tf.shape[2:])
             else:
                 sf_resized = sf
@@ -119,26 +105,20 @@ class FuzzinessDistillationLoss(nn.Module):
     def _attn_loss(self, s_feats:List[torch.Tensor], t_feats:List[torch.Tensor]):
         losses = []
         for sf, tf in zip(s_feats, t_feats):
-            # compute spatial attention maps
             sa = spatial_attention_map(sf)
             ta = spatial_attention_map(tf)
-            # L2 between maps
             losses.append(F.mse_loss(sa, ta))
         if len(losses) == 0:
             return torch.tensor(0.0, device=s_feats[0].device if len(s_feats)>0 else self.device)
         return sum(losses) / len(losses)
 
     def _relational_loss(self, s_feats:List[torch.Tensor], t_feats:List[torch.Tensor]):
-        # Simple relation: compare pairwise cosine distances of flattened pooled features
         def pooled(feat):
-            # global average pool then flatten
             return F.adaptive_avg_pool2d(feat, 1).view(feat.size(0), -1)
         svec = pooled(s_feats[-1])
         tvec = pooled(t_feats[-1])
-        # normalize
         s_norm = F.normalize(svec, dim=-1)
         t_norm = F.normalize(tvec, dim=-1)
-        # pairwise cos sim matrices
         Ss = s_norm @ s_norm.t()
         St = t_norm @ t_norm.t()
         return F.mse_loss(Ss, St)
@@ -162,10 +142,8 @@ class FuzzinessDistillationLoss(nn.Module):
         L_rel = torch.tensor(0.0, device=device)
 
         if teacher_logits is not None:
-            # logit KD
             L_logit = self._logit_kd(student_logits, teacher_logits)
 
-            # fuzziness: operate on soft probabilities (teacher detached)
             with torch.no_grad():
                 t_soft = F.softmax(teacher_logits / self.T, dim=-1)
                 t_fuzz = self._fuzziness_index(t_soft)
@@ -173,14 +151,12 @@ class FuzzinessDistillationLoss(nn.Module):
             s_fuzz = self._fuzziness_index(s_soft)
             L_fuzz = F.mse_loss(s_fuzz, t_fuzz)
 
-            # feature-level and attention only if features provided
             if student_feats is not None and teacher_feats is not None and len(student_feats)>0:
                 L_feat = self._feature_mse(student_feats, teacher_feats)
                 L_attn = self._attn_loss(student_feats, teacher_feats)
                 if self.rel_w > 0.0:
                     L_rel = self._relational_loss(student_feats, teacher_feats)
 
-        # compute schedule for beta if ramping
         if self.beta_ramp > 0:
             if epoch <= self.beta_ramp:
                 beta_eff = float(self.beta) + (float(self.beta_target) - float(self.beta)) * (epoch / float(self.beta_ramp))

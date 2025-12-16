@@ -1,4 +1,3 @@
-# train_student.py
 import os
 import argparse
 from pathlib import Path
@@ -13,10 +12,6 @@ from tqdm import tqdm
 
 from FuzzinessDistillationLoss import FuzzinessDistillationLoss
 
-
-# -------------------------------------------------
-# Utility: register hooks to capture feature maps
-# -------------------------------------------------
 def attach_feature_hooks(model, layers):
     feats = {}
 
@@ -32,9 +27,6 @@ def attach_feature_hooks(model, layers):
     return feats
 
 
-# -------------------------------------------------
-# Main
-# -------------------------------------------------
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=str, required=True)
@@ -49,9 +41,6 @@ def main():
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     os.makedirs(args.out, exist_ok=True)
 
-    # -------------------------------------------------
-    # Data
-    # -------------------------------------------------
     tfm = transforms.Compose([
         transforms.RandomCrop(32, padding=4),
         transforms.RandomHorizontalFlip(),
@@ -64,14 +53,6 @@ def main():
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=4)
     test_loader  = DataLoader(test_ds,  batch_size=args.batch_size, shuffle=False, num_workers=4)
 
-    # -------------------------------------------------
-    # Models
-    # -------------------------------------------------
-
-
-# -------------------------------------------------
-# Teacher model
-# -------------------------------------------------
     teacher = models.wide_resnet50_2(weights=None)
     teacher.fc = nn.Linear(teacher.fc.in_features, 10)
 
@@ -83,7 +64,6 @@ def main():
     state = ckpt["model_state"]
     print("Using model_state teacher weights")
 
-# Remove DataParallel prefix if present
     state = {k.replace("module.", ""): v for k, v in state.items()}
 
     missing, unexpected = teacher.load_state_dict(state, strict=False)
@@ -97,20 +77,13 @@ def main():
     for p in teacher.parameters():
         p.requires_grad = False
 
-    # -------------------------------------------------
-    # Models
-    # -------------------------------------------------
     student = models.resnet18(weights=None)
     student.fc = nn.Linear(student.fc.in_features, 10)
     student.to(device).train()
 
-    # Freeze teacher
     for p in teacher.parameters():
         p.requires_grad = False
 
-    # -------------------------------------------------
-    # Feature hooks (must match loss expectations)
-    # -------------------------------------------------
     feat_layers = [
         "layer1",
         "layer2",
@@ -121,9 +94,6 @@ def main():
     teacher_feats = attach_feature_hooks(teacher, feat_layers)
     student_feats = attach_feature_hooks(student, feat_layers)
 
-    # -------------------------------------------------
-    # Loss
-    # -------------------------------------------------
     criterion = FuzzinessDistillationLoss().to(device)
 
     optimizer = SGD(student.parameters(), lr=args.lr, momentum=0.9, weight_decay=5e-4)
@@ -131,9 +101,6 @@ def main():
 
     best_acc = 0.0
 
-    # -------------------------------------------------
-    # Training loop
-    # -------------------------------------------------
     for epoch in range(args.epochs):
         student.train()
         running_loss = 0.0
@@ -144,33 +111,23 @@ def main():
 
             optimizer.zero_grad()
 
-# ---------- TEACHER ----------
             with torch.no_grad():
                 teacher_feats.clear()
-                teacher_logits = teacher(imgs)     # Tensor [B, C]
+                teacher_logits = teacher(imgs)     
 
-# ---------- STUDENT ----------
             student_feats.clear()
-            student_logits = student(imgs)         # Tensor [B, C]
+            student_logits = student(imgs)        
 
-# ---------- FEATURES ----------
             student_feat_list = [student_feats[k] for k in feat_layers]
             teacher_feat_list = [teacher_feats[k] for k in feat_layers]
 
-# ---------- SANITY CHECK (KEEP FOR NOW) ----------
-            assert isinstance(student_logits, torch.Tensor)
-            assert isinstance(teacher_logits, torch.Tensor)
-            assert isinstance(student_feat_list, list)
-            assert isinstance(teacher_feat_list, list)
-
-# ---------- LOSS ----------
             loss, loss_dict = criterion(
-                student_logits,        # Tensor
-                student_feat_list,     # List[Tensor]
-                teacher_logits,        # Tensor
-                teacher_feat_list,     # List[Tensor]
-                targets,               # Tensor
-                epoch                  # int
+                student_logits,        
+                student_feat_list,     
+                teacher_logits,        
+                teacher_feat_list,     
+                targets,               
+                epoch                  
             )
 
             loss.backward()
@@ -180,9 +137,6 @@ def main():
 
         scheduler.step()
 
-        # -------------------------------------------------
-        # Validation
-        # -------------------------------------------------
         student.eval()
         correct = 0
         total = 0

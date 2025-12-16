@@ -1,16 +1,3 @@
-#!/usr/bin/env python3
-"""
-train_wide_resnet_resume_unfreeze.py
-
-- Transfer learning on CIFAR-10 using torchvision wide_resnet50_2 (weights=...).
-- Warmup head-only, then gradual unfreeze with differential LR.
-- MixUp / CutMix, EMA, SWA optional.
-- Resume training if checkpoints/wide_resnet_best.pth exists.
-- MPS safe: AMP only on CUDA, empty_cache(), OOM fallback (one retry with smaller batch).
-- Saves best single model to checkpoints/wide_resnet_best.pth
-- Also saves per-model checkpoints: checkpoints/wide_resnet_model{idx}.pth
-"""
-
 import os
 import argparse
 import random
@@ -27,9 +14,6 @@ from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 from torchvision.models import wide_resnet50_2, Wide_ResNet50_2_Weights
 
-# -------------------------
-# Utilities / Device logic
-# -------------------------
 def get_device(preferred='auto'):
     if preferred == 'cuda' and torch.cuda.is_available():
         return torch.device('cuda')
@@ -37,7 +21,6 @@ def get_device(preferred='auto'):
         return torch.device('mps')
     if preferred == 'cpu':
         return torch.device('cpu')
-    # auto discovery
     if torch.cuda.is_available():
         return torch.device('cuda')
     if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
@@ -76,16 +59,11 @@ class ModelEMA:
                     if model_v.dtype.is_floating_point:
                         v.copy_(v * self.decay + (1. - self.decay) * model_v)
 
-# -------------------------
-# Augmentations + Mix/CutMix
-# -------------------------
 def build_transforms(img_size=224, train=True):
-    # For CIFAR we usually use RandomCrop(32, padding=4) before resize.
     if train:
         t = [
             transforms.RandomCrop(32, padding=4),
             transforms.RandomHorizontalFlip(),
-            # AutoAugment CIFAR10 if available; otherwise RandAugment fallback
         ]
         try:
             from torchvision.transforms import AutoAugment, AutoAugmentPolicy
@@ -145,21 +123,16 @@ def apply_cutmix(x, y, alpha=1.0, device='cuda'):
     y_a, y_b = y, y[index]
     return x, y_a, y_b, lam
 
-# -------------------------
-# Model construction & helpers
-# -------------------------
 def build_wideresnet(num_classes, device, dropout=0.0, pretrained_weights=True):
     weights = Wide_ResNet50_2_Weights.DEFAULT if pretrained_weights else None
     model = wide_resnet50_2(weights=weights)
     in_f = model.fc.in_features
     model.fc = nn.Linear(in_f, num_classes)
     if dropout > 0:
-        # put dropout before fc
         model.fc = nn.Sequential(nn.Dropout(p=dropout), model.fc)
     return model.to(device)
 
 def set_requires_grad_by_name(model, requires_grad=False, name_contains=None):
-    # if name_contains is None, set all params to requires_grad
     for n, p in model.named_parameters():
         if name_contains is None:
             p.requires_grad = requires_grad
@@ -167,7 +140,6 @@ def set_requires_grad_by_name(model, requires_grad=False, name_contains=None):
             p.requires_grad = (name_contains in n) and requires_grad
 
 def freeze_backbone_except_fc(model):
-    # freeze all except final fc
     for n, p in model.named_parameters():
         if n.startswith('fc') or 'fc.' in n:
             p.requires_grad = True
@@ -175,15 +147,11 @@ def freeze_backbone_except_fc(model):
             p.requires_grad = False
 
 def unfreeze_layers_by_stage(model, stage):
-    # stage 0 = only fc (already), stage 1 = layer4+fc, stage 2 = layer3..4+fc, stage 3 = layer2..4+fc, stage 4 = all
-    # wide_resnet50_2 uses sequential layers names like layer1, layer2, layer3, layer4
     if stage <= 0:
         freeze_backbone_except_fc(model)
         return
-    # by default freeze all first then unfreeze relevant
     for n, p in model.named_parameters():
         p.requires_grad = False
-    # always unfreeze fc
     for n, p in model.named_parameters():
         if n.startswith('fc') or 'fc.' in n:
             p.requires_grad = True
@@ -204,13 +172,10 @@ def unfreeze_layers_by_stage(model, stage):
             p.requires_grad = True
 
 def build_optimizer_with_param_groups(model, base_lr, weight_decay, head_lr_mult=10.0, backbone_lrs=None):
-    # backbone_lrs: dict mapping layer name prefix to lr multiplier (relative to base_lr)
     param_groups = []
-    # head (fc)
     head_params = [p for n, p in model.named_parameters() if ('fc' in n or n.startswith('fc')) and p.requires_grad]
     if len(head_params) > 0:
         param_groups.append({'params': head_params, 'lr': base_lr * head_lr_mult})
-    # other layers grouped by prefix in backbone_lrs
     used = set()
     if backbone_lrs:
         for prefix, mult in backbone_lrs.items():
@@ -219,16 +184,11 @@ def build_optimizer_with_param_groups(model, base_lr, weight_decay, head_lr_mult
                 param_groups.append({'params': ps, 'lr': base_lr * mult})
                 for p in ps:
                     used.add(p)
-    # remaining params (any other trainable)
     remaining = [p for n, p in model.named_parameters() if p.requires_grad and p not in used and not ('fc' in n)]
     if len(remaining) > 0:
         param_groups.append({'params': remaining, 'lr': base_lr})
-    # create optimizer
     return optim.SGD(param_groups, lr=base_lr, momentum=0.9, weight_decay=weight_decay, nesterov=True)
 
-# -------------------------
-# Training / Eval loops
-# -------------------------
 def train_one_epoch(model, loader, optimizer, device, epoch, args, scaler, ema=None, accum_steps=1):
     model.train()
     total_loss = 0.0
@@ -278,7 +238,6 @@ def train_one_epoch(model, loader, optimizer, device, epoch, args, scaler, ema=N
         if ema is not None:
             ema.update(model)
 
-        # book-keeping: multiply back the scaled loss to get per-sample contribution
         total_loss += float(loss.item()) * images.size(0) * accum_steps
         total += images.size(0)
         if not (do_cut or do_mix):
@@ -312,25 +271,18 @@ def evaluate_model(model, loader, device):
     acc = 100.0 * correct / total
     return running_loss / total, acc
 
-# -------------------------
-# Resume & training loop for a single model
-# -------------------------
 def train_single_model(idx, train_loader, val_loader, device, args):
     print(f"\n=== Train model {idx+1}/{args.ensemble_size} on {device} ===")
     model = build_wideresnet(num_classes=args.num_classes, device=device, dropout=args.dropout, pretrained_weights=True)
 
-    # initial warmup: freeze backbone except fc
     unfreeze_stage = 0
     unfreeze_stage = 0
     unfreeze_stage_after = args.warmup_epochs
 
-    # apply stage 0
     unfreeze_layers_by_stage(model, stage=0)
 
-    # build optimizer with param groups (we will rebuild optimizer when we unfreeze to set proper lrs)
-    # initial optimizer: only head params are trainable so build with default base lr
     backbone_lrs = {
-        'layer4': 0.05,  # placeholder multipliers - won't be active until layer4 params require_grad
+        'layer4': 0.05,  
         'layer3': 0.02,
         'layer2': 0.01,
         'layer1': 0.005
@@ -346,30 +298,24 @@ def train_single_model(idx, train_loader, val_loader, device, args):
     best_val_acc = 0.0
 
     ckpt_path = os.path.join('checkpoints', 'wide_resnet_best.pth')
-    # if checkpoint exists, resume
     if os.path.exists(ckpt_path):
         print(f"Found checkpoint {ckpt_path} -> loading to resume training.")
         ckpt = torch.load(ckpt_path, map_location=device)
-        # load model state into current model (handle possible fc wrapper)
         try:
             model.load_state_dict(ckpt['model_state'])
         except Exception:
-            # if model was wrapped with Sequential(fc) for dropout, try partial load
             model_state = model.state_dict()
             ck_model_state = ckpt['model_state']
-            # filter keys
             filtered = {k: v for k, v in ck_model_state.items() if k in model_state and model_state[k].shape == v.shape}
             model_state.update(filtered)
             model.load_state_dict(model_state)
         best_val_acc = ckpt.get('val_acc', best_val_acc)
         start_epoch = ckpt.get('epoch', 0) + 1
-        # try to load optimizer state
         if 'optimizer_state' in ckpt:
             try:
                 optimizer.load_state_dict(ckpt['optimizer_state'])
             except Exception:
                 print("Could not load optimizer state exactly (shapes mismatch). Rebuilding optimizer fresh and skipping optimizer_state load.")
-        # EMA load
         if ema is not None and 'ema_state' in ckpt and ckpt['ema_state'] is not None:
             try:
                 ema.ema.load_state_dict(ckpt['ema_state'])
@@ -377,24 +323,18 @@ def train_single_model(idx, train_loader, val_loader, device, args):
                 pass
         print(f"Resuming from epoch {start_epoch} (best_val_acc={best_val_acc:.2f}).")
 
-    # if multi-gpu requested and cuda available
     if args.multi_gpu and device.type == 'cuda' and torch.cuda.device_count() > 1:
         model = nn.DataParallel(model)
         print(f"Using DataParallel on {torch.cuda.device_count()} GPUs")
 
-    # track oom retries
     oom_retries = 0
 
-    # training loop
     for epoch in range(start_epoch, args.epochs):
-        # decide whether to advance unfreeze stage
         if epoch >= unfreeze_stage_after and unfreeze_stage < args.unfreeze_stages:
             unfreeze_stage += 1
             print(f"Advancing unfreeze stage -> {unfreeze_stage} (epoch {epoch}). Unfreezing more layers.")
-            # if model is DataParallel, get module
             base_model = model.module if isinstance(model, nn.DataParallel) else model
             unfreeze_layers_by_stage(base_model, unfreeze_stage)
-            # rebuild optimizer with new param groups to incorporate newly unfrozen params and differential LRs
             optimizer = build_optimizer_with_param_groups(base_model, base_lr=args.lr, weight_decay=args.weight_decay,
                                                          head_lr_mult=args.head_lr_mult,
                                                          backbone_lrs={
@@ -404,7 +344,6 @@ def train_single_model(idx, train_loader, val_loader, device, args):
                                                              'layer1': args.layer1_lr_mult
                                                          })
             scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs - epoch + 1, eta_min=1e-6)
-            # if AMP scaler exists, keep it
         try:
             train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, device,
                                                     epoch+1, args, scaler, ema=ema, accum_steps=args.accum_steps)
@@ -431,15 +370,12 @@ def train_single_model(idx, train_loader, val_loader, device, args):
             else:
                 raise
 
-        # scheduler step
         scheduler.step()
 
-        # evaluate using EMA if present
         eval_model = ema.ema if (ema is not None) else (model.module if isinstance(model, nn.DataParallel) else model)
         val_loss, val_acc = evaluate_model(eval_model, val_loader, device)
         print(f"Epoch {epoch+1}/{args.epochs} - train_loss={train_loss:.4f} train_acc={train_acc:.2f} - val_loss={val_loss:.4f} val_acc={val_acc:.2f}")
 
-        # save best single model (overwrite)
         if val_acc > best_val_acc:
             best_val_acc = val_acc
             model_state = eval_model.state_dict()
@@ -455,16 +391,12 @@ def train_single_model(idx, train_loader, val_loader, device, args):
             save_checkpoint(state, os.path.join('checkpoints', f'wide_resnet_model{idx+1}.pth'))
             print(f"Saved best model to {ckpt_path} (val_acc={val_acc:.2f})")
 
-        # empty MPS cache to reduce pressure
         if device.type == 'mps':
             try: torch.mps.empty_cache()
             except: pass
 
     return best_val_acc
 
-# -------------------------
-# Main / Entrypoint
-# -------------------------
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--data', default='./data', help='CIFAR-10 root folder')
@@ -513,7 +445,6 @@ def main():
 
     set_seed(args.seed)
 
-    # transforms & datasets
     train_tf = build_transforms(args.img_size, train=True)
     val_tf = build_transforms(args.img_size, train=False)
     train_ds = datasets.CIFAR10(root=args.data, train=True, download=True, transform=train_tf)
@@ -525,7 +456,6 @@ def main():
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
                             num_workers=args.num_workers, pin_memory=pin_mem)
 
-    # set additional args aliases
     args.ema_decay = args.ema_decay if hasattr(args, 'ema_decay') else 0.9997
     args.head_lr_mult = args.head_lr_mult if hasattr(args, 'head_lr_mult') else 10.0
     args.layer4_lr_mult = args.layer4_lr_mult
@@ -540,7 +470,6 @@ def main():
     args.accum_steps = args.accum_steps
     args._start_time = time.time()
 
-    # Train ensemble sequentially, resuming if checkpoint exists
     best_overall = 0.0
     saved_paths = []
 
@@ -551,7 +480,6 @@ def main():
 
     print(f"\nBest single model val acc observed: {best_overall:.2f}%")
 
-    # Ensemble evaluation if multiple models
     if args.ensemble_size > 1:
         print("Evaluating ensemble by loading saved per-model checkpoints...")
         models_list = []
@@ -563,7 +491,6 @@ def main():
             try:
                 m.load_state_dict(ckpt['model_state'])
             except Exception:
-                # partial load fallback
                 state = m.state_dict()
                 filtered = {k: v for k, v in ckpt['model_state'].items() if k in state and state[k].shape == v.shape}
                 state.update(filtered)
