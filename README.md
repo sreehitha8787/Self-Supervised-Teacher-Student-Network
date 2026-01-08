@@ -65,7 +65,6 @@ Link: http://cs231n.stanford.edu/tiny-imagenet-200.zip
     ```bash
     git clone https://github.com/RishiTez/sem.git
     cd sem
-    git checkout VII
 
 3. Set the data in the repository:
     ```bash
@@ -93,10 +92,8 @@ Total Training Time: 2Days 3Hrs 27Mins 51Secs (On our device, Could vary based o
    - Final Accuracy: 86.66%  
 
 3. Student Model (with Knowledge Distillation)  
-   - Final Accuracy: 57.07%  
+   - Final Accuracy: 90.08%  
 
-- The baseline student lags behind the teacher by ~3%.  
-- With distillation, the student recovers most of this gap, achieving **+2.5% improvement** over the baseline.  
 - The distilled student reaches near-teacher performance while being a lighter and more efficient model.  
 
 ---
